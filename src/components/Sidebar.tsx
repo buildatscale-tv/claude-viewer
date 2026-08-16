@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   Brain,
+  Cloud,
+  FolderCode,
   FolderOpen,
   FolderSearch,
+  History,
   MessagesSquare,
   Moon,
   RefreshCw,
   Search,
   ShieldCheck,
+  SquareTerminal,
   Sun,
   Text,
   X,
@@ -18,18 +22,35 @@ import { ScrollArea } from '@/components/ui/scroll-area'
 import { Skeleton } from '@/components/ui/skeleton'
 import { formatBytes, formatCount, monthLabel } from '@/lib/format'
 import type { IndexProgress } from '@/lib/exportData'
+import type { Catalog, CodeManifest } from '@/lib/codeTypes'
 import type { ConversationMeta, ExportFileInfo, Manifest, Project } from '@/lib/types'
 import { cn } from '@/lib/utils'
-import { activeRowId, type Section, type SidebarRow, type View } from '@/lib/view'
+import {
+  SECTIONS_OF_SOURCE,
+  activeRowId,
+  sectionHasList,
+  type Section,
+  type SidebarRow,
+  type Source,
+  type View,
+} from '@/lib/view'
 
 export type { Section } from '@/lib/view'
 
-const SECTIONS: { key: Section; label: string; icon: React.ElementType }[] = [
-  { key: 'conversations', label: 'Conversations', icon: MessagesSquare },
-  { key: 'projects', label: 'Projects', icon: FolderOpen },
-  { key: 'memories', label: 'Memories', icon: Brain },
-  { key: 'activity', label: 'Account', icon: ShieldCheck },
-]
+const SECTION_META: Record<Section, { label: string; icon: React.ElementType }> = {
+  conversations: { label: 'Conversations', icon: MessagesSquare },
+  projects: { label: 'Projects', icon: FolderOpen },
+  memories: { label: 'Memories', icon: Brain },
+  activity: { label: 'Account', icon: ShieldCheck },
+  'code-sessions': { label: 'Sessions', icon: MessagesSquare },
+  'code-projects': { label: 'Folders', icon: FolderCode },
+  'code-prompts': { label: 'Prompts', icon: History },
+}
+
+const SOURCE_META: Record<Source, { label: string; icon: React.ElementType }> = {
+  export: { label: 'claude.ai', icon: Cloud },
+  code: { label: 'Claude Code', icon: SquareTerminal },
+}
 
 const PAGE = 120
 
@@ -38,10 +59,29 @@ const NOUNS: Record<Section, string> = {
   projects: 'project',
   memories: 'memory',
   activity: 'file',
+  'code-sessions': 'session',
+  'code-projects': 'folder',
+  'code-prompts': 'prompt',
+}
+
+const PLACEHOLDERS: Record<Section, string> = {
+  conversations: 'Filter titles and openers',
+  projects: 'Filter names',
+  memories: 'Filter names',
+  activity: '',
+  'code-sessions': 'Filter titles and paths',
+  'code-projects': 'Filter paths',
+  'code-prompts': '',
 }
 
 type Props = {
   manifest: Manifest | null
+  /** Which archive is open. Every list below belongs to this one. */
+  source: Source
+  onSource: (source: Source) => void
+  /** Null when the server serves no Claude Code sessions at all. */
+  codeManifest: CodeManifest | null
+  catalog: Catalog | null
   section: Section
   onSection: (section: Section) => void
   index: ConversationMeta[]
@@ -72,6 +112,10 @@ type Props = {
 
 export function Sidebar({
   manifest,
+  source,
+  onSource,
+  codeManifest,
+  catalog,
   section,
   onSection,
   index,
@@ -127,6 +171,28 @@ export function Sidebar({
   }, [rows, shown])
 
   const conversationCount = indexProgress && !index.length ? indexProgress.conversations : index.length
+  const code = source === 'code'
+  const sessionCount =
+    catalog?.projects.reduce((total, project) => total + project.sessionCount, 0) ??
+    codeManifest?.sessionCount ??
+    0
+  const folderCount =
+    catalog?.projects.filter((project) => project.sessionCount > 0).length ??
+    codeManifest?.projectCount ??
+    0
+  const exportReady = manifest?.configured !== false
+  const codeReady = codeManifest?.configured === true
+  const root = code ? codeManifest?.root : manifest?.root
+
+  const counts: Record<Section, string> = {
+    conversations: conversationCount.toLocaleString(),
+    projects: String(projects.length),
+    memories: String(Object.keys(projectMemories).length + (hasGlobalMemory ? 1 : 0)),
+    activity: '',
+    'code-sessions': sessionCount.toLocaleString(),
+    'code-projects': folderCount.toLocaleString(),
+    'code-prompts': '',
+  }
 
   return (
     <aside
@@ -140,13 +206,13 @@ export function Sidebar({
         <div className="min-w-0 flex-1">
           <button
             type="button"
-            onClick={() => onView({ kind: 'welcome' })}
+            onClick={() => onView(code ? { kind: 'code-welcome' } : { kind: 'welcome' })}
             className="-ms-1 rounded px-1 py-0.5 text-sm font-semibold tracking-tight outline-none transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
           >
-            Claude export
+            {code ? 'Claude Code' : 'Claude export'}
           </button>
-          <p className="truncate font-mono text-[11px] text-muted-foreground" title={manifest?.root}>
-            {manifest?.root ?? 'reading manifest…'}
+          <p className="truncate font-mono text-[11px] text-muted-foreground" title={root}>
+            {root ?? 'reading manifest…'}
           </p>
         </div>
         <Button variant="ghost" size="icon-sm" onClick={onToggleDark} aria-label="Toggle theme">
@@ -159,37 +225,67 @@ export function Sidebar({
         ) : null}
       </div>
 
+      <div className="px-2 pt-2">
+        <div className="grid grid-cols-2 gap-1 rounded-lg bg-muted/60 p-1">
+          {(['export', 'code'] as const).map((key) => {
+            const { label, icon: Icon } = SOURCE_META[key]
+            const ready = key === 'export' ? exportReady : codeReady
+            return (
+              <button
+                key={key}
+                type="button"
+                disabled={!ready}
+                title={ready ? undefined : reasonFor(key, codeManifest)}
+                onClick={() => onSource(key)}
+                className={cn(
+                  'flex items-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors',
+                  source === key
+                    ? 'bg-background text-foreground shadow-sm'
+                    : 'text-muted-foreground hover:text-foreground',
+                  !ready && 'cursor-not-allowed opacity-50 hover:text-muted-foreground',
+                )}
+              >
+                <Icon className="size-3.5 shrink-0" />
+                <span className="truncate">{label}</span>
+                <span className="ms-auto tabular-nums opacity-70">
+                  {key === 'export' ? conversationCount.toLocaleString() : sessionCount.toLocaleString()}
+                </span>
+              </button>
+            )
+          })}
+        </div>
+        {!exportReady || !codeReady ? (
+          <SourceNote which={codeReady ? 'export' : 'code'} codeManifest={codeManifest} onView={onView} />
+        ) : null}
+      </div>
+
       <nav className="grid grid-cols-2 gap-1 p-2">
-        {SECTIONS.map(({ key, label, icon: Icon }) => (
-          <button
-            key={key}
-            onClick={() => {
-              onSection(key)
-              if (key === 'activity') onView({ kind: 'activity' })
-            }}
-            className={cn(
-              'flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors',
-              section === key
-                ? 'bg-sidebar-accent text-sidebar-accent-foreground'
-                : 'text-muted-foreground hover:bg-sidebar-accent/60',
-            )}
-          >
-            <Icon className="size-4 shrink-0" />
-            <span className="truncate">{label}</span>
-            <span className="ms-auto text-[11px] tabular-nums opacity-70">
-              {key === 'conversations'
-                ? conversationCount.toLocaleString()
-                : key === 'projects'
-                  ? projects.length
-                  : key === 'memories'
-                    ? Object.keys(projectMemories).length + (hasGlobalMemory ? 1 : 0)
-                    : ''}
-            </span>
-          </button>
-        ))}
+        {SECTIONS_OF_SOURCE[source].map((key) => {
+          const { label, icon: Icon } = SECTION_META[key]
+          return (
+            <button
+              key={key}
+              onClick={() => {
+                onSection(key)
+                if (key === 'activity') onView({ kind: 'activity' })
+                if (key === 'code-prompts') onView({ kind: 'code-prompts' })
+              }}
+              className={cn(
+                'flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition-colors',
+                section === key
+                  ? 'bg-sidebar-accent text-sidebar-accent-foreground'
+                  : 'text-muted-foreground hover:bg-sidebar-accent/60',
+              )}
+            >
+              <Icon className="size-4 shrink-0" />
+              <span className="truncate">{label}</span>
+              <span className="ms-auto text-[11px] tabular-nums opacity-70">{counts[key]}</span>
+            </button>
+          )
+        })}
       </nav>
 
-      {section !== 'activity' ? (
+      {sectionHasList(section) ? (
         <div className="space-y-2 px-3 pb-2">
           <div className="relative">
             <Search className="absolute start-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
@@ -202,12 +298,12 @@ export function Sidebar({
                 // handled here. Otherwise "/" then Escape would do nothing.
                 if (event.key === 'Escape' && filter) onFilter('')
               }}
-              placeholder={section === 'conversations' ? 'Filter titles and openers' : 'Filter names'}
+              placeholder={PLACEHOLDERS[section]}
               // text-base below md, or iOS zooms the page when the field takes focus.
               className="h-9 ps-8 text-base md:h-8 md:text-sm"
             />
           </div>
-          {section === 'conversations' && filter.trim() ? (
+          {(section === 'conversations' || section === 'code-sessions') && filter.trim() ? (
             <Button
               variant="secondary"
               size="sm"
@@ -215,7 +311,9 @@ export function Sidebar({
               onClick={() => onDeepSearch(filter.trim())}
             >
               <Text />
-              <span className="truncate">Search every message for "{filter.trim()}"</span>
+              <span className="truncate">
+                Search every {code ? 'session' : 'message'} for "{filter.trim()}"
+              </span>
             </Button>
           ) : null}
         </div>
@@ -227,7 +325,7 @@ export function Sidebar({
             <IndexingState progress={indexProgress} />
           ) : null}
 
-          {section !== 'activity' && !(section === 'conversations' && index.length === 0) ? (
+          {sectionHasList(section) && !(section === 'conversations' && index.length === 0) ? (
             <>
               {groups.map((group) => (
                 <div key={group.key || 'flat'}>
@@ -294,9 +392,75 @@ export function Sidebar({
               </p>
             </div>
           ) : null}
+
+          {section === 'code-prompts' ? (
+            <div className="space-y-2 px-2 py-2 text-xs text-muted-foreground">
+              <p>Every prompt you have typed, newest first, is in the main view.</p>
+              <ul className="space-y-1">
+                <li className="flex justify-between gap-2 font-mono">
+                  <span>projects/</span>
+                  <span className="shrink-0">{formatCount(folderCount, 'folder')}</span>
+                </li>
+                <li className="flex justify-between gap-2 font-mono">
+                  <span>history.jsonl</span>
+                  <span className="shrink-0">
+                    {codeManifest?.hasHistory
+                      ? formatBytes(catalog?.historySize) || 'reading…'
+                      : 'missing'}
+                  </span>
+                </li>
+              </ul>
+              <Button
+                variant="outline"
+                size="sm"
+                className="mt-2 w-full"
+                onClick={() => onView({ kind: 'code-setup' })}
+              >
+                <FolderSearch /> Change the .claude folder
+              </Button>
+              <p>
+                Sessions are read where they sit. Nothing under that folder is copied or changed.
+              </p>
+            </div>
+          ) : null}
         </div>
       </ScrollArea>
     </aside>
+  )
+}
+
+/** Why a source cannot be opened, in the same words the switch shows on hover. */
+function reasonFor(source: Source, codeManifest: CodeManifest | null): string {
+  if (source === 'export') return 'No claude.ai export folder is set.'
+  return codeManifest
+    ? 'No .claude folder is set.'
+    : 'This server does not serve Claude Code sessions.'
+}
+
+function SourceNote({
+  which,
+  codeManifest,
+  onView,
+}: {
+  which: Source
+  codeManifest: CodeManifest | null
+  onView: (view: View) => void
+}) {
+  // A server with no Claude Code block has no folder to be pointed at either.
+  const fixable = which === 'export' || Boolean(codeManifest)
+  return (
+    <p className="mt-1.5 px-1 text-[11px] leading-snug text-muted-foreground">
+      {reasonFor(which, codeManifest)}{' '}
+      {fixable ? (
+        <button
+          type="button"
+          onClick={() => onView(which === 'export' ? { kind: 'setup' } : { kind: 'code-setup' })}
+          className="underline underline-offset-2 hover:text-foreground"
+        >
+          Point it at one
+        </button>
+      ) : null}
+    </p>
   )
 }
 

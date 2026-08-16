@@ -1,5 +1,9 @@
 // Shapes found in a claude.ai account export. Every field is optional where the
 // export is inconsistent, because an older or newer export may drop one.
+//
+// The Claude Code session shapes are a separate source and live in codeTypes.ts.
+
+import type { CodeManifest } from './codeTypes'
 
 export type ContentBlock = {
   type: string
@@ -143,4 +147,11 @@ export type Manifest = {
     login_history: ExportFileInfo | null
   }
   projects?: ExportFileInfo[]
+  /**
+   * The Claude Code sessions on this machine, which are a separate source with
+   * its own folder. Absent on a server that only serves an export, so every
+   * reader must guard. The two sources are independently optional and neither
+   * missing may break the other.
+   */
+  codeSessions?: CodeManifest
 }

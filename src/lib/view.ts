@@ -1,8 +1,23 @@
-import { formatCount, formatDate, monthKey } from './format'
+import { formatBytes, formatCount, formatDate, monthKey } from './format'
+import type { Catalog, CodeProject, CodeSession } from './codeTypes'
 import type { ConversationMeta, ExportFileInfo, Project } from './types'
 
+/**
+ * Which archive is open. The claude.ai export is one folder of JSON files, and
+ * Claude Code is the session history under ~/.claude. They share the shell, so
+ * every list, address, and key press carries the source with it.
+ */
+export type Source = 'export' | 'code'
+
 /** Which sidebar tab owns the list under the filter field. */
-export type Section = 'conversations' | 'projects' | 'memories' | 'activity'
+export type Section =
+  | 'conversations'
+  | 'projects'
+  | 'memories'
+  | 'activity'
+  | 'code-sessions'
+  | 'code-projects'
+  | 'code-prompts'
 
 /** What the main pane is showing, holding the record it needs to draw. */
 export type View =
@@ -14,6 +29,12 @@ export type View =
   | { kind: 'memory'; scope: 'project'; projectUuid: string }
   | { kind: 'activity' }
   | { kind: 'search'; query: string }
+  | { kind: 'code-welcome' }
+  | { kind: 'code-setup' }
+  | { kind: 'code-session'; session: CodeSession; focusMessageUuid?: string }
+  | { kind: 'code-project'; project: CodeProject }
+  | { kind: 'code-prompts' }
+  | { kind: 'code-search'; query: string }
 
 /**
  * The same target named only by uuid. A record cannot go in the address bar,
@@ -29,8 +50,38 @@ export type Route =
   | { kind: 'memory'; scope: 'project'; projectUuid: string }
   | { kind: 'activity' }
   | { kind: 'search'; query: string }
+  | { kind: 'code-welcome' }
+  | { kind: 'code-setup' }
+  | { kind: 'code-session'; dir: string; id: string; messageUuid?: string }
+  | { kind: 'code-project'; dir: string }
+  | { kind: 'code-prompts' }
+  | { kind: 'code-search'; query: string }
 
 export type ProjectEntry = { file: ExportFileInfo; project: Project }
+
+/** The tabs of one source, in the order the sidebar shows them. */
+export const SECTIONS_OF_SOURCE: Record<Source, Section[]> = {
+  export: ['conversations', 'projects', 'memories', 'activity'],
+  code: ['code-sessions', 'code-projects', 'code-prompts'],
+}
+
+export function sourceOfSection(section: Section): Source {
+  return section.startsWith('code-') ? 'code' : 'export'
+}
+
+export function sourceOfRoute(route: Route): Source {
+  return route.kind.startsWith('code-') ? 'code' : 'export'
+}
+
+/** The tab a source opens on, and the one to fall back to. */
+export function defaultSection(source: Source): Section {
+  return SECTIONS_OF_SOURCE[source][0]
+}
+
+/** False for a tab whose whole content is the main pane, so it has no filter. */
+export function sectionHasList(section: Section): boolean {
+  return section !== 'activity' && section !== 'code-prompts'
+}
 
 const QUERY_KEY = 'q='
 
@@ -43,6 +94,36 @@ function decode(value: string): string {
   }
 }
 
+function queryOf(query: string): string {
+  const pair = query.split('&').find((entry) => entry.startsWith(QUERY_KEY))
+  return pair ? decode(pair.slice(QUERY_KEY.length)) : ''
+}
+
+/**
+ * Everything under #/cc. An unrecognised tail becomes the Claude Code overview
+ * rather than the export one, so a mistyped address never changes source under
+ * the reader.
+ */
+function parseCodeHash(parts: string[], query: string): Route {
+  const [, first, second, third, fourth, fifth] = parts
+
+  if (parts.length === 1) return { kind: 'code-welcome' }
+  if (first === 'setup' && parts.length === 2) return { kind: 'code-setup' }
+  if (first === 'prompts' && parts.length === 2) return { kind: 'code-prompts' }
+  if (first === 's' && second && third) {
+    if (parts.length === 4) return { kind: 'code-session', dir: second, id: third }
+    if (parts.length === 6 && fourth === 'm' && fifth) {
+      return { kind: 'code-session', dir: second, id: third, messageUuid: fifth }
+    }
+  }
+  if (first === 'p' && second && parts.length === 3) return { kind: 'code-project', dir: second }
+  if (first === 'search' && parts.length === 2) {
+    const text = queryOf(query)
+    if (text) return { kind: 'code-search', query: text }
+  }
+  return { kind: 'code-welcome' }
+}
+
 /** Reads a location hash. Anything unrecognised becomes the overview. */
 export function parseHash(raw: string): Route {
   const body = raw.startsWith('#') ? raw.slice(1) : raw
@@ -51,6 +132,7 @@ export function parseHash(raw: string): Route {
   const [head, first, second, third] = parts
 
   if (!head) return { kind: 'welcome' }
+  if (head === 'cc') return parseCodeHash(parts, query)
   if (head === 'setup' && parts.length === 1) return { kind: 'setup' }
   if (head === 'account' && parts.length === 1) return { kind: 'activity' }
   if (head === 'c' && first) {
@@ -66,8 +148,7 @@ export function parseHash(raw: string): Route {
       : { kind: 'memory', scope: 'project', projectUuid: first }
   }
   if (head === 'search' && parts.length === 1) {
-    const pair = query.split('&').find((entry) => entry.startsWith(QUERY_KEY))
-    const text = pair ? decode(pair.slice(QUERY_KEY.length)) : ''
+    const text = queryOf(query)
     if (text) return { kind: 'search', query: text }
   }
   return { kind: 'welcome' }
@@ -91,6 +172,22 @@ export function hashOf(route: Route): string {
         : `#/memory/${encodeURIComponent(route.projectUuid)}`
     case 'search':
       return `#/search?q=${encodeURIComponent(route.query)}`
+    case 'code-welcome':
+      return '#/cc'
+    case 'code-setup':
+      return '#/cc/setup'
+    case 'code-prompts':
+      return '#/cc/prompts'
+    case 'code-session': {
+      // The folder name is the project id and can run past a hundred characters.
+      // It is encoded whole and never split on its dashes.
+      const base = `#/cc/s/${encodeURIComponent(route.dir)}/${encodeURIComponent(route.id)}`
+      return route.messageUuid ? `${base}/m/${encodeURIComponent(route.messageUuid)}` : base
+    }
+    case 'code-project':
+      return `#/cc/p/${encodeURIComponent(route.dir)}`
+    case 'code-search':
+      return `#/cc/search?q=${encodeURIComponent(route.query)}`
     default:
       return '#/'
   }
@@ -120,6 +217,23 @@ export function routeOf(view: View): Route {
       return { kind: 'activity' }
     case 'setup':
       return { kind: 'setup' }
+    case 'code-session':
+      return {
+        kind: 'code-session',
+        dir: view.session.dir,
+        id: view.session.id,
+        messageUuid: view.focusMessageUuid,
+      }
+    case 'code-project':
+      return { kind: 'code-project', dir: view.project.dir }
+    case 'code-search':
+      return { kind: 'code-search', query: view.query }
+    case 'code-prompts':
+      return { kind: 'code-prompts' }
+    case 'code-setup':
+      return { kind: 'code-setup' }
+    case 'code-welcome':
+      return { kind: 'code-welcome' }
     default:
       return { kind: 'welcome' }
   }
@@ -137,6 +251,13 @@ export function sectionOf(route: Route): Section | null {
       return 'memories'
     case 'activity':
       return 'activity'
+    case 'code-session':
+    case 'code-search':
+      return 'code-sessions'
+    case 'code-project':
+      return 'code-projects'
+    case 'code-prompts':
+      return 'code-prompts'
     default:
       return null
   }
@@ -150,6 +271,9 @@ export type ResolveContext = {
   projectMemories: Record<string, string>
   hasGlobalMemory: boolean
   memoriesReady: boolean
+  /** Every Claude Code project and session, or null until the server answers. */
+  catalog: Catalog | null
+  catalogReady: boolean
 }
 
 export type Resolved = {
@@ -196,9 +320,38 @@ export function resolveView(route: Route, ctx: ResolveContext): Resolved {
       return { view: { kind: 'activity' }, pending: false }
     case 'setup':
       return { view: { kind: 'setup' }, pending: false }
+    case 'code-session': {
+      const session = findProject(ctx.catalog, route.dir)?.sessions.find(
+        (entry) => entry.id === route.id,
+      )
+      if (session) {
+        return {
+          view: { kind: 'code-session', session, focusMessageUuid: route.messageUuid },
+          pending: false,
+        }
+      }
+      return { view: null, pending: !ctx.catalogReady }
+    }
+    case 'code-project': {
+      const project = findProject(ctx.catalog, route.dir)
+      if (project) return { view: { kind: 'code-project', project }, pending: false }
+      return { view: null, pending: !ctx.catalogReady }
+    }
+    case 'code-search':
+      return { view: { kind: 'code-search', query: route.query }, pending: false }
+    case 'code-prompts':
+      return { view: { kind: 'code-prompts' }, pending: false }
+    case 'code-setup':
+      return { view: { kind: 'code-setup' }, pending: false }
+    case 'code-welcome':
+      return { view: { kind: 'code-welcome' }, pending: false }
     default:
       return { view: { kind: 'welcome' }, pending: false }
   }
+}
+
+function findProject(catalog: Catalog | null, dir: string): CodeProject | undefined {
+  return catalog?.projects.find((project) => project.dir === dir)
 }
 
 /** One line of the sidebar list, drawn by the sidebar and stepped by the keyboard. */
@@ -208,7 +361,7 @@ export type SidebarRow = {
   title: string
   subtitle: string
   meta: string
-  /** Month bucket for the conversation list. Empty in every other list. */
+  /** Month bucket for the conversation and session lists. Empty elsewhere. */
   group: string
 }
 
@@ -221,6 +374,10 @@ export function activeRowId(view: View): string | null {
       return `p:${view.uuid}`
     case 'memory':
       return view.scope === 'global' ? 'memory:global' : `memory:${view.projectUuid}`
+    case 'code-session':
+      return `cc:${view.session.dir}/${view.session.id}`
+    case 'code-project':
+      return `ccp:${view.project.dir}`
     default:
       return null
   }
@@ -231,8 +388,23 @@ export type RowContext = {
   projects: ProjectEntry[]
   projectMemories: Record<string, string>
   hasGlobalMemory: boolean
+  catalog: Catalog | null
   /** The filter text, trimmed and lowercased. */
   needle: string
+}
+
+/** The path a project is known by. The folder name is a fallback, not a path. */
+function pathOf(project: CodeProject): string {
+  return project.cwd || project.dir
+}
+
+/**
+ * The date a session is filed under. Some files carry no timestamp in their
+ * head or tail, and the last write to the file is the closest honest stand in.
+ */
+function whenOf(session: CodeSession): string {
+  if (session.last) return session.last
+  return session.mtime ? new Date(session.mtime).toISOString() : ''
 }
 
 /**
@@ -303,5 +475,62 @@ export function sidebarRows(section: Section, ctx: RowContext): SidebarRow[] {
     return rows
   }
 
+  if (section === 'code-sessions') {
+    // Sorted across every project, so the newest work is at the top whichever
+    // folder it happened in. The month headings follow from that order.
+    const dated: { at: number; row: SidebarRow }[] = []
+    for (const project of ctx.catalog?.projects ?? []) {
+      const path = pathOf(project)
+      for (const session of project.sessions) {
+        if (
+          ctx.needle &&
+          !session.title.toLowerCase().includes(ctx.needle) &&
+          !path.toLowerCase().includes(ctx.needle) &&
+          !session.id.startsWith(ctx.needle)
+        ) {
+          continue
+        }
+        const when = whenOf(session)
+        dated.push({
+          at: Date.parse(when) || 0,
+          row: {
+            id: `cc:${session.dir}/${session.id}`,
+            view: { kind: 'code-session', session },
+            title: session.title || 'Untitled session',
+            subtitle: path,
+            meta: `${formatDate(when)} · ${formatBytes(session.size)}`,
+            group: monthKey(when),
+          },
+        })
+      }
+    }
+    return dated.sort((a, b) => b.at - a.at).map((entry) => entry.row)
+  }
+
+  if (section === 'code-projects') {
+    // A folder holding only subfolders yields a project with no session. It is
+    // in the catalog so the count is honest, and hidden here so the list is.
+    const projects = (ctx.catalog?.projects ?? []).filter((project) => project.sessionCount > 0)
+    const rows = ctx.needle
+      ? projects.filter((project) => pathOf(project).toLowerCase().includes(ctx.needle))
+      : projects
+    return [...rows]
+      .sort((a, b) => (b.newest ?? '').localeCompare(a.newest ?? ''))
+      .map((project) => ({
+        id: `ccp:${project.dir}`,
+        view: { kind: 'code-project', project },
+        title: leafOf(pathOf(project)),
+        subtitle: project.cwd || 'No record in this folder carries a path.',
+        meta: `${formatDate(project.newest)} · ${formatCount(project.sessionCount, 'session')}`,
+        group: '',
+      }))
+  }
+
   return []
+}
+
+/** The last segment of a path, which is what a folder is called day to day. */
+function leafOf(path: string): string {
+  const parts = path.split('/').filter(Boolean)
+  return parts.at(-1) ?? path
 }

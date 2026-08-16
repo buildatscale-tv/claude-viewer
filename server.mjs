@@ -1,24 +1,29 @@
-// Static server for the built viewer, plus the export endpoints.
+// Static server for the built viewer, plus the endpoints for both archives.
 // Node built-ins only, so `npm start` needs nothing beyond the build.
 //
-//   npm start                                  find the export
-//   npm start -- --export-dir ~/claude-data    say where it is
+//   npm start                                  find the export and the sessions
+//   npm start -- --export-dir ~/claude-data    say where the export is
+//   npm start -- --claude-dir ~/.claude        say where the sessions are
 //   npm start -- --host --port 8080            reach it from another device
 //   npm start -- --bind 100.64.0.1             bind one address only
 //
-// CLAUDE_EXPORT_DIR, HOST, and PORT do the same as the flags.
+// CLAUDE_EXPORT_DIR, CLAUDE_CONFIG_DIR, HOST, and PORT do the same as the flags.
 
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import http from 'node:http'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
+import { resolveClaudeHome } from './server/claudeHome.mjs'
 import { dataMiddleware } from './server/dataMiddleware.mjs'
 import { resolveExportRoot } from './server/exportRoot.mjs'
 
 const { values: flags } = parseArgs({
   options: {
     'export-dir': { type: 'string', short: 'd' },
+    // Declared, because an option parseArgs does not know about is read as a
+    // boolean and the path after it becomes a stray positional.
+    'claude-dir': { type: 'string' },
     port: { type: 'string', short: 'p' },
     // A bare flag, so --host never swallows the token that follows it.
     host: { type: 'boolean', default: false },
@@ -47,6 +52,7 @@ const MIME = {
 
 const serveData = dataMiddleware({
   root: flags['export-dir'],
+  claudeRoot: flags['claude-dir'],
   allowSetRoot: !flags['no-setup'],
 })
 
@@ -99,5 +105,13 @@ server.listen(PORT, HOST, async () => {
   } else {
     console.log('No export folder found. The page will ask for the path.')
     console.log(`Places tried:          ${resolved.tried.join(', ')}`)
+  }
+
+  const sessions = await resolveClaudeHome({ explicit: flags['claude-dir'] })
+  if (sessions.valid) {
+    console.log(`Reading sessions from  ${sessions.root} (${sessions.source})`)
+  } else {
+    console.log('No Claude Code folder found. The page will ask for the path.')
+    console.log(`Places tried:          ${sessions.tried.join(', ')}`)
   }
 })

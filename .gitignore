@@ -23,8 +23,14 @@ dist-ssr
 *.sln
 *.sw?
 
-# The folder chosen by the setup screen, specific to this machine
+# The folders chosen by the setup screens, specific to this machine
 .export-dir
+.claude-dir
+
+# What the server derives from ~/.claude. Both hold session titles and prompt
+# text, so neither belongs in the repository.
+.cc-catalog.json
+.cc-lines/
 
 # Never commit an export. The viewer reads one in place and needs no copy, but
 # the folder search accepts an export dropped beside the app, so guard it here.

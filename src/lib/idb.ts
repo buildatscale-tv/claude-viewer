@@ -48,6 +48,15 @@ export async function cacheSet(key: string, value: unknown): Promise<void> {
   }
 }
 
+/**
+ * Namespace for the Claude Code source. The export index keys start with
+ * `index:`, so keeping this source under its own prefix means a key from one
+ * archive can never answer for the other.
+ */
+export const CODE_CACHE_PREFIX = 'cc:'
+
+export const codeCacheKey = (name: string) => `${CODE_CACHE_PREFIX}${name}`
+
 /** Drops every cached index. Used by the rebuild control in the sidebar. */
 export async function cacheClear(): Promise<void> {
   try {

@@ -8,7 +8,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-import { jqCommand, referenceLine, type Reference } from '@/lib/reference'
+import { jqCommandOf, referenceLineOf, type AnyReference } from '@/lib/codeReference'
 import { cn } from '@/lib/utils'
 
 async function writeClipboard(value: string): Promise<boolean> {
@@ -30,7 +30,12 @@ async function writeClipboard(value: string): Promise<boolean> {
 }
 
 type Props = {
-  reference: Reference
+  /**
+   * A JSON Pointer into the claude.ai export, or a line in a Claude Code
+   * session file. The two archives address a node differently and the menu is
+   * the same for both, so the format is chosen inside the two helpers.
+   */
+  reference: AnyReference
   /** Raw node behind the reference, offered as "JSON". */
   json?: () => unknown
   /**
@@ -50,7 +55,7 @@ export function CopyReference({ reference, json, text, label, className, size = 
   // the reference for the button.
   const primary = text
     ? { value: text, what: 'Markdown', name: 'Copy markdown' }
-    : { value: () => referenceLine(reference), what: 'Reference', name: 'Copy reference' }
+    : { value: () => referenceLineOf(reference), what: 'Reference', name: 'Copy reference' }
 
   async function copy(value: string, what: string) {
     const ok = await writeClipboard(value)
@@ -91,10 +96,10 @@ export function CopyReference({ reference, json, text, label, className, size = 
           {text && (
             <DropdownMenuItem onSelect={() => copy(text(), 'Markdown')}>Markdown</DropdownMenuItem>
           )}
-          <DropdownMenuItem onSelect={() => copy(referenceLine(reference), 'Reference')}>
+          <DropdownMenuItem onSelect={() => copy(referenceLineOf(reference), 'Reference')}>
             Agent reference
           </DropdownMenuItem>
-          <DropdownMenuItem onSelect={() => copy(jqCommand(reference), 'jq command')}>
+          <DropdownMenuItem onSelect={() => copy(jqCommandOf(reference), 'jq command')}>
             jq command
           </DropdownMenuItem>
           {json && (

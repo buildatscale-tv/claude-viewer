@@ -8,6 +8,12 @@ import { SearchView } from '@/components/SearchView'
 import { SetupView } from '@/components/SetupView'
 import { Sidebar } from '@/components/Sidebar'
 import { WelcomeView } from '@/components/WelcomeView'
+import { CodeProjectView } from '@/components/code/CodeProjectView'
+import { CodeSearchView } from '@/components/code/CodeSearchView'
+import { CodeSetupView } from '@/components/code/CodeSetupView'
+import { CodeWelcomeView } from '@/components/code/CodeWelcomeView'
+import { PromptsView } from '@/components/code/PromptsView'
+import { SessionView } from '@/components/code/SessionView'
 import {
   ConversationReader,
   buildConversationIndex,
@@ -22,6 +28,14 @@ import {
   type SearchProgress,
   type SearchResult,
 } from '@/lib/exportData'
+import { SessionReader, fetchCatalog, searchSessions } from '@/lib/codeData'
+import type {
+  Catalog,
+  CodeSearchDone,
+  CodeSearchHit,
+  CodeSearchProgress,
+  CodeSession,
+} from '@/lib/codeTypes'
 import type { ConversationMeta, LoginEvent, Manifest, User } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Menu, Moon, Sun } from 'lucide-react'
@@ -31,12 +45,17 @@ import { useIsMobile } from '@/lib/useIsMobile'
 import { cn } from '@/lib/utils'
 import {
   activeRowId,
+  defaultSection,
   resolveView,
   routeOf,
+  sectionHasList,
   sectionOf,
   sidebarRows,
+  sourceOfRoute,
+  sourceOfSection,
   type ProjectEntry,
   type Section,
+  type Source,
   type View,
 } from '@/lib/view'
 
@@ -47,6 +66,18 @@ type SearchState = {
   result: SearchResult | null
   error: string | null
 }
+
+/** The same shape for the Claude Code side, where hits arrive one at a time. */
+type CodeSearchState = {
+  query: string
+  running: boolean
+  progress: CodeSearchProgress | null
+  hits: CodeSearchHit[]
+  done: CodeSearchDone | null
+  error: string | null
+}
+
+const SOURCE_KEY = 'claude-viewer-source'
 
 function useDarkMode() {
   const [dark, setDark] = useState(() => {
@@ -73,16 +104,23 @@ export default function App() {
   const [projectMemories, setProjectMemories] = useState<Record<string, string>>({})
   const [users, setUsers] = useState<User[]>([])
   const [logins, setLogins] = useState<LoginEvent[]>([])
+  const [catalog, setCatalog] = useState<Catalog | null>(null)
+  const [codeError, setCodeError] = useState<string | null>(null)
   // A pasted address names records that are still loading. These say when a
   // miss is final, so an unknown id falls back instead of waiting forever.
   const [indexReady, setIndexReady] = useState(false)
   const [projectsReady, setProjectsReady] = useState(false)
   const [memoriesReady, setMemoriesReady] = useState(false)
+  const [catalogReady, setCatalogReady] = useState(false)
 
   const { route, hash, navigate } = useHashRoute()
-  const [section, setSection] = useState<Section>(() => sectionOf(route) ?? 'conversations')
+  const source: Source = sourceOfRoute(route)
+  const [section, setSection] = useState<Section>(() => sectionOf(route) ?? defaultSection(source))
   const [filter, setFilter] = useState('')
   const [search, setSearch] = useState<SearchState | null>(null)
+  const [codeSearch, setCodeSearch] = useState<CodeSearchState | null>(null)
+  // One in flight search across both sources. Leaving the other running would
+  // read gigabytes for a set of results nobody is waiting on.
   const searchAbort = useRef<AbortController | null>(null)
   const [dark, toggleDark] = useDarkMode()
   // Bumped by the setup screen, which reruns the load against the new folder.
@@ -99,11 +137,32 @@ export default function App() {
     setIndexReady(false)
     setProjectsReady(false)
     setMemoriesReady(false)
+    setCatalogReady(false)
 
     fetchManifest().then(
       async (loaded) => {
         if (cancelled) return
         setManifest(loaded)
+
+        // The two sources are independent. Either can be missing, and a failure
+        // in one must leave the other readable.
+        if (loaded.codeSessions?.configured) {
+          fetchCatalog().then(
+            (built) => {
+              if (cancelled) return
+              setCatalog(built)
+              setCatalogReady(true)
+            },
+            (error) => {
+              if (cancelled) return
+              setCodeError(String(error))
+              setCatalogReady(true)
+            },
+          )
+        } else {
+          setCatalogReady(true)
+        }
+
         if (!loaded.configured) return
 
         loadMemories().then(
@@ -162,6 +221,7 @@ export default function App() {
         setIndexReady(true)
         setProjectsReady(true)
         setMemoriesReady(true)
+        setCatalogReady(true)
       },
     )
 
@@ -174,6 +234,8 @@ export default function App() {
   const conversationsPath = manifest?.files?.conversations?.path ?? 'conversations.json'
   const memoriesPath = manifest?.files?.memories?.path ?? 'memories.json'
   const hasGlobalMemory = Boolean(globalMemory)
+  const codeManifest = manifest?.codeSessions ?? null
+  const codeRoot = codeManifest?.root ?? ''
 
   const resolved = useMemo(
     () =>
@@ -185,36 +247,84 @@ export default function App() {
         projectMemories,
         hasGlobalMemory,
         memoriesReady,
+        catalog,
+        catalogReady,
       }),
-    [route, index, indexReady, projects, projectsReady, projectMemories, hasGlobalMemory, memoriesReady],
+    [
+      route,
+      index,
+      indexReady,
+      projects,
+      projectsReady,
+      projectMemories,
+      hasGlobalMemory,
+      memoriesReady,
+      catalog,
+      catalogReady,
+    ],
   )
   const view = useMemo<View>(() => resolved.view ?? { kind: 'welcome' }, [resolved])
   /** The address names a record whose file is still being read. */
   const opening = !resolved.view && resolved.pending
 
+  // One reader per session, because each session is its own file. The export
+  // side keeps a single reader instead, since it reads one file for every chat.
+  const openSession = view.kind === 'code-session' ? view.session : null
+  const sessionReader = useMemo(
+    () => (openSession ? new SessionReader(openSession) : null),
+    [openSession],
+  )
+
   // An id that no record carries is not worth an error page. Rewrite the
-  // address to the overview, so back does not land on the dead one again.
+  // address to the overview of the source it named, so back does not land on
+  // the dead one again and the archive under the reader does not change.
   useEffect(() => {
     if (resolved.view || resolved.pending) return
-    navigate({ kind: 'welcome' }, true)
-  }, [resolved, navigate])
+    navigate(sourceOfRoute(route) === 'code' ? { kind: 'code-welcome' } : { kind: 'welcome' }, true)
+  }, [resolved, route, navigate])
 
   // A restored address decides which list the sidebar shows. This watches the
-  // route alone, so picking a tab by hand is not undone on the next render.
+  // route alone, so picking a tab by hand is not undone on the next render. An
+  // address with no list of its own keeps the open tab, unless that tab belongs
+  // to the other archive.
   useEffect(() => {
     const next = sectionOf(route)
-    if (next) setSection(next)
+    setSection((current) => {
+      if (next) return next
+      const wanted = sourceOfRoute(route)
+      return sourceOfSection(current) === wanted ? current : defaultSection(wanted)
+    })
   }, [route])
 
-  // Words typed for one section would silently empty the next one.
+  // Words typed for one section, or one source, would silently empty the next.
   useEffect(() => {
     setFilter('')
-  }, [section])
+  }, [section, source])
+
+  // Read once, before the effect below writes this visit's own source over it.
+  const [remembered] = useState(() => localStorage.getItem(SOURCE_KEY))
+
+  // The last archive opened, so a bare address lands where you left off.
+  useEffect(() => {
+    localStorage.setItem(SOURCE_KEY, source)
+  }, [source])
+
+  // Runs once, when the manifest names what is configured. A stored source only
+  // decides where the bare overview lands, and one configured source decides it
+  // outright. An address that names a source has already won by now.
+  const restored = useRef(false)
+  useEffect(() => {
+    if (restored.current || !manifest) return
+    restored.current = true
+    if (route.kind !== 'welcome') return
+    const codeOnly = manifest.codeSessions?.configured === true && !manifest.configured
+    const wanted = remembered === 'code' && manifest.codeSessions?.configured === true
+    if (codeOnly || wanted) navigate({ kind: 'code-welcome' }, true)
+  }, [manifest, remembered, route.kind, navigate])
 
   useEffect(() => {
-    if (manifest && !manifest.configured && route.kind !== 'setup') {
-      navigate({ kind: 'setup' }, true)
-    }
+    if (!manifest || manifest.configured || manifest.codeSessions?.configured) return
+    if (route.kind !== 'setup' && route.kind !== 'code-setup') navigate({ kind: 'setup' }, true)
   }, [manifest, route.kind, navigate])
 
   const rows = useMemo(
@@ -224,9 +334,10 @@ export default function App() {
         projects,
         projectMemories,
         hasGlobalMemory,
+        catalog,
         needle: filter.trim().toLowerCase(),
       }),
-    [section, index, projects, projectMemories, hasGlobalMemory, filter],
+    [section, index, projects, projectMemories, hasGlobalMemory, catalog, filter],
   )
 
   const go = useCallback(
@@ -270,6 +381,42 @@ export default function App() {
     [index, manifest],
   )
 
+  const startCodeSearch = useCallback((query: string) => {
+    searchAbort.current?.abort()
+    const controller = new AbortController()
+    searchAbort.current = controller
+
+    setCodeSearch({ query, running: true, progress: null, hits: [], done: null, error: null })
+
+    searchSessions(
+      query,
+      {
+        onProgress: (progress) =>
+          setCodeSearch((state) => (state?.query === query ? { ...state, progress } : state)),
+        onHit: (hit) =>
+          setCodeSearch((state) =>
+            state?.query === query ? { ...state, hits: [...state.hits, hit] } : state,
+          ),
+      },
+      { signal: controller.signal },
+    ).then(
+      (result) => {
+        if (controller.signal.aborted) return
+        setCodeSearch((state) =>
+          state?.query === query
+            ? { ...state, running: false, hits: result.hits, done: result.done }
+            : state,
+        )
+      },
+      (error) => {
+        if (controller.signal.aborted) return
+        setCodeSearch((state) =>
+          state?.query === query ? { ...state, running: false, error: String(error) } : state,
+        )
+      },
+    )
+  }, [])
+
   // The last result stays in state under its query. Coming back to the address
   // of a search that already ran shows it again and reads no bytes. The file is
   // 116 MB, so running it twice for the same words is minutes wasted.
@@ -278,6 +425,13 @@ export default function App() {
     if (search?.query === route.query) return
     startSearch(route.query)
   }, [route, search, startSearch])
+
+  // The same bargain on the Claude Code side, where a full pass reads 2.0 GB.
+  useEffect(() => {
+    if (route.kind !== 'code-search') return
+    if (codeSearch?.query === route.query) return
+    startCodeSearch(route.query)
+  }, [route, codeSearch, startCodeSearch])
 
   // A new selection starts at the top. A search hit scrolls itself into place
   // afterwards, once the conversation it belongs to has loaded.
@@ -295,6 +449,25 @@ export default function App() {
       })
     },
     [go],
+  )
+
+  const openCodeHit = useCallback(
+    (hit: CodeSearchHit) => {
+      // The hit carries the ids, and the record behind them is in the catalog,
+      // so the address is enough and resolveView finds the session.
+      //
+      // A hit from a subagent transcript names a record in that file, not in
+      // the session, so asking the session to focus it would scroll to nothing.
+      // Open the session and leave the focus off until the transcript views
+      // land. Only a search run with subagents=1 can produce one.
+      navigate({
+        kind: 'code-session',
+        dir: hit.dir,
+        id: hit.id,
+        messageUuid: hit.agent ? undefined : hit.uuid,
+      })
+    },
+    [navigate],
   )
 
   // On a phone the sidebar is a drawer over the content, so choosing something
@@ -324,8 +497,9 @@ export default function App() {
 
       if (event.key === '/') {
         event.preventDefault()
-        // The account tab has no filter field, so move to one that has.
-        if (section === 'activity') setSection('conversations')
+        // A tab whose content is the main pane has no filter field, so move to
+        // one that has, staying inside the archive that is open.
+        if (!sectionHasList(section)) setSection(defaultSection(source))
         if (isMobile) setDrawerOpen(true)
         setFocusFilterTick((tick) => tick + 1)
         return
@@ -351,11 +525,31 @@ export default function App() {
 
     document.addEventListener('keydown', onKeyDown)
     return () => document.removeEventListener('keydown', onKeyDown)
-  }, [drawerOpen, filter, go, isMobile, rows, section, view])
+  }, [drawerOpen, filter, go, isMobile, rows, section, source, view])
 
   const configured = manifest?.configured !== false
+  const codeConfigured = codeManifest?.configured === true
 
-  if (!configured || view.kind === 'setup') {
+  if (view.kind === 'code-setup') {
+    return (
+      <div className="h-dvh overflow-y-auto bg-background text-foreground">
+        <CodeSetupView
+          manifest={manifest}
+          onConfigured={() => {
+            // The new folder means a new catalog, so start the load again.
+            setCatalog(null)
+            setCodeError(null)
+            setBootCount((count) => count + 1)
+            navigate({ kind: 'code-welcome' }, true)
+          }}
+        />
+        <Toaster position="bottom-right" />
+      </div>
+    )
+  }
+
+  // Neither archive is set, so there is nothing to put a sidebar beside.
+  if ((!configured && !codeConfigured) || view.kind === 'setup') {
     return (
       <div className="h-dvh overflow-y-auto bg-background text-foreground">
         <SetupView
@@ -388,6 +582,14 @@ export default function App() {
 
       <Sidebar
         manifest={manifest}
+        source={source}
+        onSource={(next) => {
+          navigate(next === 'code' ? { kind: 'code-welcome' } : { kind: 'welcome' })
+          setSection(defaultSection(next))
+          if (isMobile) setDrawerOpen(false)
+        }}
+        codeManifest={codeManifest}
+        catalog={catalog}
         section={section}
         onSection={setSection}
         index={index}
@@ -402,7 +604,7 @@ export default function App() {
         view={view}
         onView={selectView}
         onDeepSearch={(query) => {
-          navigate({ kind: 'search', query })
+          navigate(source === 'code' ? { kind: 'code-search', query } : { kind: 'search', query })
           if (isMobile) setDrawerOpen(false)
         }}
         onRebuildIndex={() => {
@@ -430,7 +632,18 @@ export default function App() {
           >
             <Menu />
           </Button>
-          <p className="min-w-0 flex-1 truncate text-sm font-medium">{titleOf(view, projects)}</p>
+          {/* The title doubles as the way back to the top. A session runs to
+              thousands of lines on a phone, and the bar is the one thing on
+              screen at every scroll position. A button rather than a tap
+              handler on the text, so the keyboard reaches it too. */}
+          <button
+            type="button"
+            onClick={() => mainRef.current?.scrollTo({ top: 0, behavior: 'smooth' })}
+            className="min-w-0 flex-1 truncate text-start text-sm font-medium"
+            title="Scroll to the top"
+          >
+            {titleOf(view, projects)}
+          </button>
           <Button variant="ghost" size="icon" onClick={toggleDark} aria-label="Toggle theme">
             {dark ? <Sun /> : <Moon />}
           </Button>
@@ -540,6 +753,67 @@ export default function App() {
             </p>
           )
         ) : null}
+
+        {codeError && source === 'code' ? (
+          <div className="mx-auto w-full max-w-3xl px-6 py-10">
+            <div className="rounded-xl border border-destructive/40 bg-destructive/5 p-5 text-sm">
+              <p className="font-medium text-destructive">The sessions could not be read.</p>
+              <p className="mt-2 text-muted-foreground">{codeError}</p>
+              <p className="mt-2 text-muted-foreground">
+                The folder is <code className="font-mono">{codeRoot || 'not set'}</code>. It has to
+                hold a <code className="font-mono">projects</code> folder.
+              </p>
+            </div>
+          </div>
+        ) : null}
+
+        {!codeError && !opening && view.kind === 'code-welcome' ? (
+          <CodeWelcomeView
+            catalog={catalog}
+            root={codeRoot}
+            platform={codeManifest?.platform ?? ''}
+            source={codeManifest?.source}
+            onGo={(next) => {
+              setSection(next)
+              if (next === 'code-prompts') go({ kind: 'code-prompts' })
+            }}
+          />
+        ) : null}
+
+        {view.kind === 'code-session' && sessionReader ? (
+          <SessionView
+            key={`${view.session.dir}/${view.session.id}${view.focusMessageUuid ?? ''}`}
+            session={view.session}
+            reader={sessionReader}
+            path={sessionPathOf(codeRoot, view.session)}
+            focusMessageUuid={view.focusMessageUuid}
+          />
+        ) : null}
+
+        {view.kind === 'code-project' ? (
+          <CodeProjectView
+            key={view.project.dir}
+            project={view.project}
+            onOpen={(session) => go({ kind: 'code-session', session })}
+            onSearch={(query) => navigate({ kind: 'code-search', query })}
+          />
+        ) : null}
+
+        {view.kind === 'code-prompts' ? (
+          <PromptsView onSearch={(query) => navigate({ kind: 'code-search', query })} />
+        ) : null}
+
+        {view.kind === 'code-search' ? (
+          <CodeSearchView
+            query={view.query}
+            running={codeSearch?.query === view.query ? codeSearch.running : true}
+            progress={codeSearch?.query === view.query ? codeSearch.progress : null}
+            hits={codeSearch?.query === view.query ? codeSearch.hits : []}
+            done={codeSearch?.query === view.query ? codeSearch.done : null}
+            error={codeSearch?.query === view.query ? codeSearch.error : null}
+            onOpen={openCodeHit}
+          />
+        ) : null}
         </main>
       </div>
 
@@ -571,9 +845,27 @@ function titleOf(view: View, projects: ProjectEntry[]): string {
       return 'Account and activity'
     case 'search':
       return `Search: ${view.query}`
+    case 'code-session':
+      return view.session.title || 'Untitled session'
+    case 'code-project':
+      return view.project.cwd || view.project.dir
+    case 'code-prompts':
+      return 'Prompt history'
+    case 'code-search':
+      return `Search sessions: ${view.query}`
+    case 'code-setup':
+      return 'Claude Code folder'
+    case 'code-welcome':
+      return 'Claude Code'
     default:
       return 'Claude export'
   }
+}
+
+/** Where the session sits on disk, for the header and for a copied reference. */
+function sessionPathOf(root: string, session: CodeSession): string {
+  const file = `projects/${session.dir}/${session.id}.jsonl`
+  return root ? `${root.replace(/\/$/, '')}/${file}` : file
 }
 
 function noop() {}

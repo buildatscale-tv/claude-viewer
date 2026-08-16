@@ -1,21 +1,36 @@
-// Serves a Claude account export in place. Nothing is copied, rewritten, or
-// pre-extracted, so a newer export in the same folder needs only a refresh.
+// Serves two archives in place. Nothing is copied, rewritten, or pre-extracted,
+// so a newer export or a session written a minute ago needs only a refresh.
 //
-// Endpoints:
-//   GET  /api/manifest        what the export holds, with absolute paths
-//   POST /api/export-dir      point the viewer at a different folder
+// The claude.ai export:
+//   GET  /api/manifest        what both sources hold, with absolute paths
+//   POST /api/export-dir      point the viewer at a different export folder
 //   GET  /api/data/<name>     the bytes of one export file, Range aware
 //
-// Range matters. conversations.json can pass 100 MB, so the viewer indexes it
-// once and then reads single conversations back by byte offset.
+// The Claude Code sessions under ~/.claude, served by codeSessions.mjs:
+//   POST /api/cc-dir                                point at a different .claude folder
+//   GET  /api/cc/catalog                            every project and session
+//   GET  /api/cc/lines/<dir>/<id>                   byte offsets of every line
+//   GET  /api/cc/session/<dir>/<id>.jsonl           one session, Range aware
+//   GET  /api/cc/tool-result/<dir>/<id>/<name>.txt  one overflowed tool result
+//   GET  /api/cc/subagents/<dir>/<id>               the transcripts of one session
+//   GET  /api/cc/subagent/<dir>/<id>/<name>.jsonl   one subagent transcript, Range aware
+//   GET  /api/cc/sublines/<dir>/<id>/<name>         byte offsets of one transcript
+//   GET  /api/cc/history                            the prompt history, Range aware
+//   GET  /api/cc/search?q=&project=&tools=1&subagents=1   streaming search
 //
-// Only the files a Claude export contains are served, and only from the chosen
-// folder. The list below is the whole surface, which keeps the server safe to
-// reach over a private network.
+// Range matters. conversations.json can pass 100 MB and one session here can
+// pass 70 MB, so the viewer indexes each once and then reads back by offset.
+//
+// Either source may be missing and the other still works. Both serve an
+// allowlist and nothing else, which is what keeps the server safe to reach over
+// a private network. The allowlist matters more on the Claude Code side, where
+// the same folder holds credentials.
 
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import path from 'node:path'
+import { MARKER_DIR, holdsSessions, resolveClaudeHome, saveClaudeDir } from './claudeHome.mjs'
+import { createCodeRoutes } from './codeSessions.mjs'
 import {
   MARKER_FILE,
   holdsExport,
@@ -44,7 +59,7 @@ function describe(root, name, stat) {
   return { name, path: path.join(root, name), size: stat.size, mtime: stat.mtimeMs }
 }
 
-async function buildManifest(state) {
+async function buildExportManifest(state) {
   if (!state.root) {
     return { configured: false, root: '', source: state.source, tried: state.tried, marker: MARKER_FILE }
   }
@@ -120,14 +135,19 @@ function parseRange(header, size) {
   return { start, end: Math.min(end, size - 1) }
 }
 
-async function serveFile(req, res, target) {
+/**
+ * One file, Range aware. `asType` names the content type for a caller whose
+ * extension the map above does not cover, which is how codeSessions.mjs serves
+ * a .jsonl and a tool result through this same implementation.
+ */
+async function serveFile(req, res, target, asType) {
   const stat = await statOrNull(target)
   if (!stat || !stat.isFile()) {
     sendJson(res, 404, { error: 'not found', path: target })
     return
   }
 
-  const type = MIME[path.extname(target)] ?? 'application/octet-stream'
+  const type = asType ?? MIME[path.extname(target)] ?? 'application/octet-stream'
   const range = parseRange(req.headers.range, stat.size)
 
   if (req.method === 'HEAD') {
@@ -168,10 +188,11 @@ async function serveFile(req, res, target) {
 /**
  * Connect style middleware, used by the Vite dev server and by server.mjs.
  *
- * `root` overrides every other source of the path. `allowSetRoot` false turns
- * off the setup endpoint, which suits a shared or read only deployment.
+ * `root` overrides every other source of the export path, `claudeRoot` does the
+ * same for the session folder. `allowSetRoot` false turns off both setup
+ * endpoints, which suits a shared or read only deployment.
  */
-export function dataMiddleware({ root, allowSetRoot = true } = {}) {
+export function dataMiddleware({ root, claudeRoot, allowSetRoot = true } = {}) {
   const state = { root: '', source: 'pending', tried: [] }
   const ready = resolveExportRoot({ explicit: root }).then((resolved) => {
     state.root = resolved.valid ? resolved.root : ''
@@ -185,13 +206,40 @@ export function dataMiddleware({ root, allowSetRoot = true } = {}) {
     return state
   })
 
+  const codeState = { root: '', realRoot: '', source: 'pending', tried: [], platform: process.platform }
+  const codeReady = resolveClaudeHome({ explicit: claudeRoot }).then((resolved) => {
+    codeState.root = resolved.valid ? resolved.root : ''
+    codeState.realRoot = resolved.realRoot
+    codeState.source = resolved.valid ? resolved.source : 'none'
+    codeState.tried = resolved.tried
+    codeState.platform = resolved.platform
+    if (!resolved.valid && (resolved.source === 'flag' || resolved.source === 'environment')) {
+      console.warn(`No ${MARKER_DIR} folder in ${resolved.root} (from the ${resolved.source})`)
+    }
+    return codeState
+  })
+
+  const code = createCodeRoutes({ state: codeState, ready: codeReady, serveFile, sendJson })
+
+  async function buildManifest(exportState) {
+    return { ...(await buildExportManifest(exportState)), codeSessions: await code.manifest() }
+  }
+
   return function claudeExportMiddleware(req, res, next) {
     const url = new URL(req.url ?? '/', 'http://localhost')
-    const pathname = decodeURIComponent(url.pathname)
+    let pathname
+    try {
+      pathname = decodeURIComponent(url.pathname)
+    } catch {
+      // A malformed escape is a bad request, not a reason to throw inside the
+      // middleware and take the connection down.
+      sendJson(res, 400, { error: 'bad path' })
+      return
+    }
 
     if (pathname === '/api/manifest') {
-      ready
-        .then(buildManifest)
+      Promise.all([ready, codeReady])
+        .then(() => buildManifest(state))
         .then((manifest) => sendJson(res, 200, manifest))
         .catch((error) => sendJson(res, 500, { error: String(error) }))
       return
@@ -220,6 +268,45 @@ export function dataMiddleware({ root, allowSetRoot = true } = {}) {
           sendJson(res, 200, await buildManifest(state))
         })
         .catch((error) => sendJson(res, 500, { error: String(error) }))
+      return
+    }
+
+    if (pathname === '/api/cc-dir') {
+      if (!allowSetRoot) {
+        sendJson(res, 403, { error: 'the session folder is fixed on this server' })
+        return
+      }
+      codeReady
+        .then(async () => {
+          const body = await readBody(req)
+          const wanted = normalizePath(JSON.parse(body || '{}').path)
+          if (!wanted) {
+            sendJson(res, 400, { error: 'give a folder path' })
+            return
+          }
+          if (!(await holdsSessions(wanted))) {
+            sendJson(res, 400, { error: `no ${MARKER_DIR} folder in ${wanted}` })
+            return
+          }
+          codeState.root = wanted
+          // The resolved form is what every path check compares against, so it
+          // has to move with the root.
+          codeState.realRoot = await fsp.realpath(wanted)
+          codeState.source = 'saved'
+          await saveClaudeDir(wanted)
+          sendJson(res, 200, await code.manifest())
+        })
+        .catch((error) => sendJson(res, 500, { error: String(error) }))
+      return
+    }
+
+    if (pathname.startsWith('/api/cc/')) {
+      code.handle(req, res, pathname, url).catch((error) => {
+        // The search endpoint streams, so a late failure has already sent its
+        // headers. Ending the response is all that is left.
+        if (res.headersSent) res.end()
+        else sendJson(res, 500, { error: String(error) })
+      })
       return
     }
 

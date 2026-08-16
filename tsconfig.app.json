@@ -25,5 +25,9 @@
     "erasableSyntaxOnly": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["src"]
+  "include": ["src"],
+  /* Tests run in node and legitimately import node:fs and friends. They are
+     checked by tsconfig.test.json, which grants node types. Keeping them out
+     here stops app code picking up a node global it cannot use in a browser. */
+  "exclude": ["src/**/*.test.ts", "src/**/*.test.tsx"]
 }
