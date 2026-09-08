@@ -8,7 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { CopyReference } from '@/components/CopyReference'
 import { Markdown } from '@/components/Markdown'
 import { formatCount, formatDateTime } from '@/lib/format'
-import { loadProject } from '@/lib/exportData'
+import { loadProject, memoryPointerTokens } from '@/lib/exportData'
 import { jqOf, pointerOf } from '@/lib/reference'
 import type { ExportFileInfo, Project } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -17,10 +17,18 @@ type Props = {
   file: ExportFileInfo
   memory?: string
   memoryPath?: string
+  /** True when memories.json is a one-element array, the older export spelling. */
+  memoryWrapped?: boolean
   onSearchConversations: (query: string) => void
 }
 
-export function ProjectView({ file, memory, memoryPath, onSearchConversations }: Props) {
+export function ProjectView({
+  file,
+  memory,
+  memoryPath,
+  memoryWrapped = true,
+  onSearchConversations,
+}: Props) {
   const [project, setProject] = useState<Project | null>(null)
   const [error, setError] = useState<string | null>(null)
 
@@ -137,8 +145,8 @@ export function ProjectView({ file, memory, memoryPath, onSearchConversations }:
                 label="Copy"
                 reference={{
                   path: memoryPath,
-                  pointer: pointerOf(0, 'project_memories', project.uuid),
-                  jq: jqOf(0, 'project_memories', project.uuid),
+                  pointer: pointerOf(...memoryPointerTokens(memoryWrapped, 'project_memories', project.uuid)),
+                  jq: jqOf(...memoryPointerTokens(memoryWrapped, 'project_memories', project.uuid)),
                   label: `memory of project "${project.name}"`,
                 }}
                 text={() => memory}

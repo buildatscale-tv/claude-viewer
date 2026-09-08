@@ -1,6 +1,6 @@
 import { formatBytes, formatCount, formatDate, monthKey } from './format'
 import type { Catalog, CodeProject, CodeSession } from './codeTypes'
-import type { ConversationMeta, ExportFileInfo, Project } from './types'
+import type { ConversationMeta, ExportFileInfo, MemoryFile, Project } from './types'
 
 /**
  * Which archive is open. The claude.ai export is one folder of JSON files, and
@@ -27,6 +27,7 @@ export type View =
   | { kind: 'project'; uuid: string; file: ExportFileInfo }
   | { kind: 'memory'; scope: 'global' }
   | { kind: 'memory'; scope: 'project'; projectUuid: string }
+  | { kind: 'memory'; scope: 'file'; path: string }
   | { kind: 'activity' }
   | { kind: 'search'; query: string }
   | { kind: 'code-welcome' }
@@ -48,6 +49,7 @@ export type Route =
   | { kind: 'project'; uuid: string }
   | { kind: 'memory'; scope: 'global' }
   | { kind: 'memory'; scope: 'project'; projectUuid: string }
+  | { kind: 'memory'; scope: 'file'; path: string }
   | { kind: 'activity' }
   | { kind: 'search'; query: string }
   | { kind: 'code-welcome' }
@@ -142,6 +144,9 @@ export function parseHash(raw: string): Route {
     }
   }
   if (head === 'p' && first && parts.length === 2) return { kind: 'project', uuid: first }
+  if (head === 'memory' && first === 'file' && second && parts.length === 3) {
+    return { kind: 'memory', scope: 'file', path: second }
+  }
   if (head === 'memory' && first && parts.length === 2) {
     return first === 'global'
       ? { kind: 'memory', scope: 'global' }
@@ -167,9 +172,9 @@ export function hashOf(route: Route): string {
     case 'project':
       return `#/p/${encodeURIComponent(route.uuid)}`
     case 'memory':
-      return route.scope === 'global'
-        ? '#/memory/global'
-        : `#/memory/${encodeURIComponent(route.projectUuid)}`
+      if (route.scope === 'global') return '#/memory/global'
+      if (route.scope === 'file') return `#/memory/file/${encodeURIComponent(route.path)}`
+      return `#/memory/${encodeURIComponent(route.projectUuid)}`
     case 'search':
       return `#/search?q=${encodeURIComponent(route.query)}`
     case 'code-welcome':
@@ -208,9 +213,9 @@ export function routeOf(view: View): Route {
     case 'project':
       return { kind: 'project', uuid: view.uuid }
     case 'memory':
-      return view.scope === 'global'
-        ? { kind: 'memory', scope: 'global' }
-        : { kind: 'memory', scope: 'project', projectUuid: view.projectUuid }
+      if (view.scope === 'global') return { kind: 'memory', scope: 'global' }
+      if (view.scope === 'file') return { kind: 'memory', scope: 'file', path: view.path }
+      return { kind: 'memory', scope: 'project', projectUuid: view.projectUuid }
     case 'search':
       return { kind: 'search', query: view.query }
     case 'activity':
@@ -270,6 +275,7 @@ export type ResolveContext = {
   projectsReady: boolean
   projectMemories: Record<string, string>
   hasGlobalMemory: boolean
+  memoryFiles: MemoryFile[]
   memoriesReady: boolean
   /** Every Claude Code project and session, or null until the server answers. */
   catalog: Catalog | null
@@ -304,6 +310,12 @@ export function resolveView(route: Route, ctx: ResolveContext): Resolved {
     case 'memory': {
       if (route.scope === 'global') {
         if (ctx.hasGlobalMemory) return { view: { kind: 'memory', scope: 'global' }, pending: false }
+        return { view: null, pending: !ctx.memoriesReady }
+      }
+      if (route.scope === 'file') {
+        if (ctx.memoryFiles.some((file) => file.path === route.path)) {
+          return { view: { kind: 'memory', scope: 'file', path: route.path }, pending: false }
+        }
         return { view: null, pending: !ctx.memoriesReady }
       }
       if (route.projectUuid in ctx.projectMemories) {
@@ -373,7 +385,9 @@ export function activeRowId(view: View): string | null {
     case 'project':
       return `p:${view.uuid}`
     case 'memory':
-      return view.scope === 'global' ? 'memory:global' : `memory:${view.projectUuid}`
+      if (view.scope === 'global') return 'memory:global'
+      if (view.scope === 'file') return `memory:file:${view.path}`
+      return `memory:${view.projectUuid}`
     case 'code-session':
       return `cc:${view.session.dir}/${view.session.id}`
     case 'code-project':
@@ -388,6 +402,7 @@ export type RowContext = {
   projects: ProjectEntry[]
   projectMemories: Record<string, string>
   hasGlobalMemory: boolean
+  memoryFiles: MemoryFile[]
   catalog: Catalog | null
   /** The filter text, trimmed and lowercased. */
   needle: string
@@ -472,6 +487,24 @@ export function sidebarRows(section: Section, ctx: RowContext): SidebarRow[] {
         group: '',
       })
     }
+    for (const file of ctx.memoryFiles) {
+      const title = memoryFileName(file.path)
+      if (
+        ctx.needle &&
+        !title.toLowerCase().includes(ctx.needle) &&
+        !file.path.toLowerCase().includes(ctx.needle)
+      ) {
+        continue
+      }
+      rows.push({
+        id: `memory:file:${file.path}`,
+        view: { kind: 'memory', scope: 'file', path: file.path },
+        title,
+        subtitle: file.content.replace(/^---[\s\S]*?---\s*/, '').slice(0, 160),
+        meta: file.path,
+        group: memoryFileGroup(file.path),
+      })
+    }
     return rows
   }
 
@@ -527,6 +560,18 @@ export function sidebarRows(section: Section, ctx: RowContext): SidebarRow[] {
   }
 
   return []
+}
+
+/** Last path segment without `.md`, which is how a memory file is titled. */
+export function memoryFileName(path: string): string {
+  const last = path.split('/').filter(Boolean).at(-1) ?? path
+  return last.replace(/\.md$/i, '')
+}
+
+/** First folder in the path, used as a sidebar heading. Root files sit under files. */
+export function memoryFileGroup(path: string): string {
+  const parts = path.split('/').filter(Boolean)
+  return parts.length > 1 ? parts[0] : 'files'
 }
 
 /** The last segment of a path, which is what a folder is called day to day. */

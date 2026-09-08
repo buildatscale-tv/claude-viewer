@@ -14,6 +14,8 @@ import type {
   LoginEvent,
   Manifest,
   MemoriesFile,
+  MemoryFile,
+  MemoriesRecord,
   Project,
   User,
 } from './types'
@@ -54,6 +56,42 @@ async function fetchJson<T>(name: string): Promise<T> {
 }
 
 export const loadMemories = () => fetchJson<MemoriesFile>('memories.json')
+
+export type NormalizedMemories = {
+  conversations_memory: string
+  project_memories: Record<string, string>
+  memory_files: MemoryFile[]
+  /** True when the file is a top-level array, which older exports used. */
+  wrapped: boolean
+}
+
+/** Turns either export spelling into one record the rest of the app can read. */
+export function normalizeMemories(raw: MemoriesFile | null | undefined): NormalizedMemories {
+  const wrapped = Array.isArray(raw)
+  const record: MemoriesRecord = wrapped ? (raw[0] ?? {}) : (raw ?? {})
+  const files = Array.isArray(record.memory_files) ? record.memory_files : []
+  return {
+    conversations_memory:
+      typeof record.conversations_memory === 'string' ? record.conversations_memory : '',
+    project_memories:
+      record.project_memories && typeof record.project_memories === 'object'
+        ? record.project_memories
+        : {},
+    memory_files: files.filter(
+      (file): file is MemoryFile =>
+        Boolean(file) && typeof file.path === 'string' && typeof file.content === 'string',
+    ),
+    wrapped,
+  }
+}
+
+/** JSON Pointer tokens inside memories.json, for either file spelling. */
+export function memoryPointerTokens(
+  wrapped: boolean,
+  ...tokens: (string | number)[]
+): (string | number)[] {
+  return wrapped ? [0, ...tokens] : tokens
+}
 export const loadUsers = () => fetchJson<User[]>('users.json')
 export const loadLoginHistory = () => fetchJson<{ login_events: LoginEvent[] }>('login_history.json')
 export const loadProject = (fileName: string) => fetchJson<Project>(fileName)

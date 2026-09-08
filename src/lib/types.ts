@@ -94,11 +94,25 @@ export type Project = {
   docs: ProjectDoc[]
 }
 
-export type MemoriesFile = {
+/** One markdown file from the newer memory store inside memories.json. */
+export type MemoryFile = {
+  path: string
+  content: string
+  updated_at?: string
+}
+
+export type MemoriesRecord = {
   conversations_memory?: string
   project_memories?: Record<string, string>
+  memory_files?: MemoryFile[]
   account_uuid?: string
-}[]
+}
+
+/**
+ * Older exports wrap the record in a one-element array. Current ones are the
+ * record itself, and add `memory_files`.
+ */
+export type MemoriesFile = MemoriesRecord | MemoriesRecord[]
 
 export type LoginEvent = {
   account_uuid?: string

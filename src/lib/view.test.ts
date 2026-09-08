@@ -75,6 +75,7 @@ function resolveContext(over: Partial<ResolveContext> = {}): ResolveContext {
     projectsReady: true,
     projectMemories: {},
     hasGlobalMemory: false,
+    memoryFiles: [],
     memoriesReady: true,
     catalog: null,
     catalogReady: true,
@@ -88,6 +89,7 @@ function rowContext(over: Partial<RowContext> = {}): RowContext {
     projects: [],
     projectMemories: {},
     hasGlobalMemory: false,
+    memoryFiles: [],
     catalog: null,
     needle: '',
     ...over,
@@ -104,6 +106,7 @@ describe('the addresses that already shipped', () => {
     '#/p/proj-1',
     '#/memory/global',
     '#/memory/proj-1',
+    '#/memory/file/%2Fareas%2Fbuild-at-scale.md',
     '#/search?q=canvas%20scale',
   ]
 
@@ -126,6 +129,7 @@ describe('the addresses that already shipped', () => {
     expect(sectionOf(parseHash('#/search?q=x'))).toBe('conversations')
     expect(sectionOf(parseHash('#/p/proj-1'))).toBe('projects')
     expect(sectionOf(parseHash('#/memory/global'))).toBe('memories')
+    expect(sectionOf(parseHash('#/memory/file/%2Fprofile.md'))).toBe('memories')
     expect(sectionOf(parseHash('#/account'))).toBe('activity')
     expect(sectionOf(parseHash('#/'))).toBeNull()
   })
@@ -408,5 +412,52 @@ describe('the project list', () => {
   it('draws nothing at all before the catalog arrives', () => {
     expect(sidebarRows('code-sessions', rowContext())).toEqual([])
     expect(sidebarRows('code-projects', rowContext())).toEqual([])
+  })
+})
+
+describe('memory files', () => {
+  const files = [
+    { path: '/profile.md', content: 'Name: Alex' },
+    { path: '/areas/build-at-scale.md', content: '---\ntags: [work]\n---\nKeep the list small.' },
+  ]
+
+  it('round trips a file path that holds slashes', () => {
+    const route: Route = { kind: 'memory', scope: 'file', path: '/areas/build-at-scale.md' }
+    expect(hashOf(route)).toBe('#/memory/file/%2Fareas%2Fbuild-at-scale.md')
+    expect(parseHash(hashOf(route))).toEqual(route)
+  })
+
+  it('finds the file the address names', () => {
+    const resolved = resolveView(
+      { kind: 'memory', scope: 'file', path: '/profile.md' },
+      resolveContext({ memoryFiles: files }),
+    )
+    expect(resolved).toEqual({
+      view: { kind: 'memory', scope: 'file', path: '/profile.md' },
+      pending: false,
+    })
+  })
+
+  it('waits while memories are still coming', () => {
+    const waiting = resolveView(
+      { kind: 'memory', scope: 'file', path: '/profile.md' },
+      resolveContext({ memoriesReady: false }),
+    )
+    expect(waiting).toEqual({ view: null, pending: true })
+  })
+
+  it('lists files under the first folder, and a root file under files', () => {
+    const rows = sidebarRows('memories', rowContext({ memoryFiles: files }))
+    expect(rows.map((row) => [row.title, row.group, row.id])).toEqual([
+      ['profile', 'files', 'memory:file:/profile.md'],
+      ['build-at-scale', 'areas', 'memory:file:/areas/build-at-scale.md'],
+    ])
+    expect(rows[1].subtitle).toBe('Keep the list small.')
+  })
+
+  it('filters on the title and the path', () => {
+    const ctx = rowContext({ memoryFiles: files, needle: 'build' })
+    expect(sidebarRows('memories', ctx).map((row) => row.title)).toEqual(['build-at-scale'])
+    expect(sidebarRows('memories', rowContext({ memoryFiles: files, needle: 'zzz' }))).toEqual([])
   })
 })

@@ -22,6 +22,8 @@ import {
   loadMemories,
   loadProject,
   loadUsers,
+  memoryPointerTokens,
+  normalizeMemories,
   searchConversations,
   type IndexProgress,
   type SearchHit,
@@ -36,7 +38,7 @@ import type {
   CodeSearchProgress,
   CodeSession,
 } from '@/lib/codeTypes'
-import type { ConversationMeta, LoginEvent, Manifest, User } from '@/lib/types'
+import type { ConversationMeta, LoginEvent, Manifest, MemoryFile, User } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Menu, Moon, Sun } from 'lucide-react'
 import { cacheClear } from '@/lib/idb'
@@ -46,6 +48,7 @@ import { cn } from '@/lib/utils'
 import {
   activeRowId,
   defaultSection,
+  memoryFileName,
   resolveView,
   routeOf,
   sectionHasList,
@@ -102,6 +105,8 @@ export default function App() {
   const [projects, setProjects] = useState<ProjectEntry[]>([])
   const [globalMemory, setGlobalMemory] = useState('')
   const [projectMemories, setProjectMemories] = useState<Record<string, string>>({})
+  const [memoryFiles, setMemoryFiles] = useState<MemoryFile[]>([])
+  const [memoriesWrapped, setMemoriesWrapped] = useState(true)
   const [users, setUsers] = useState<User[]>([])
   const [logins, setLogins] = useState<LoginEvent[]>([])
   const [catalog, setCatalog] = useState<Catalog | null>(null)
@@ -168,8 +173,11 @@ export default function App() {
         loadMemories().then(
           (memories) => {
             if (cancelled) return
-            setGlobalMemory(memories[0]?.conversations_memory ?? '')
-            setProjectMemories(memories[0]?.project_memories ?? {})
+            const normalized = normalizeMemories(memories)
+            setGlobalMemory(normalized.conversations_memory)
+            setProjectMemories(normalized.project_memories)
+            setMemoryFiles(normalized.memory_files)
+            setMemoriesWrapped(normalized.wrapped)
             setMemoriesReady(true)
           },
           () => !cancelled && setMemoriesReady(true),
@@ -246,6 +254,7 @@ export default function App() {
         projectsReady,
         projectMemories,
         hasGlobalMemory,
+        memoryFiles,
         memoriesReady,
         catalog,
         catalogReady,
@@ -258,6 +267,7 @@ export default function App() {
       projectsReady,
       projectMemories,
       hasGlobalMemory,
+      memoryFiles,
       memoriesReady,
       catalog,
       catalogReady,
@@ -334,10 +344,11 @@ export default function App() {
         projects,
         projectMemories,
         hasGlobalMemory,
+        memoryFiles,
         catalog,
         needle: filter.trim().toLowerCase(),
       }),
-    [section, index, projects, projectMemories, hasGlobalMemory, catalog, filter],
+    [section, index, projects, projectMemories, hasGlobalMemory, memoryFiles, catalog, filter],
   )
 
   const go = useCallback(
@@ -597,6 +608,7 @@ export default function App() {
         projects={projects}
         projectMemories={projectMemories}
         hasGlobalMemory={hasGlobalMemory}
+        memoryFiles={memoryFiles}
         rows={rows}
         filter={filter}
         onFilter={setFilter}
@@ -673,7 +685,11 @@ export default function App() {
             manifest={manifest}
             conversationCount={index.length}
             projectCount={projects.length}
-            memoryCount={Object.keys(projectMemories).length + (hasGlobalMemory ? 1 : 0)}
+            memoryCount={
+              Object.keys(projectMemories).length +
+              (hasGlobalMemory ? 1 : 0) +
+              memoryFiles.length
+            }
             loginCount={logins.length}
             onGo={(next) => {
               setSection(next)
@@ -698,6 +714,7 @@ export default function App() {
             file={view.file}
             memory={projectMemories[view.uuid]}
             memoryPath={memoriesPath}
+            memoryWrapped={memoriesWrapped}
             onSearchConversations={(query) => navigate({ kind: 'search', query })}
           />
         ) : null}
@@ -708,7 +725,7 @@ export default function App() {
             title="Conversations memory"
             subtitle="Carried across every chat outside a project"
             body={globalMemory}
-            tokens={[0, 'conversations_memory']}
+            tokens={memoryPointerTokens(memoriesWrapped, 'conversations_memory')}
             label="conversations memory"
           />
         ) : null}
@@ -722,8 +739,23 @@ export default function App() {
             }
             subtitle="Project memory"
             body={projectMemories[view.projectUuid] ?? ''}
-            tokens={[0, 'project_memories', view.projectUuid]}
+            tokens={memoryPointerTokens(memoriesWrapped, 'project_memories', view.projectUuid)}
             label={`memory of project ${view.projectUuid}`}
+          />
+        ) : null}
+
+        {view.kind === 'memory' && view.scope === 'file' ? (
+          <MemoryView
+            path={memoriesPath}
+            title={memoryFileName(view.path)}
+            subtitle={view.path}
+            body={memoryFiles.find((file) => file.path === view.path)?.content ?? ''}
+            tokens={memoryPointerTokens(
+              memoriesWrapped,
+              'memory_files',
+              memoryFiles.findIndex((file) => file.path === view.path),
+            )}
+            label={`memory file ${view.path}`}
           />
         ) : null}
 
@@ -837,10 +869,12 @@ function titleOf(view: View, projects: ProjectEntry[]): string {
     case 'project':
       return projects.find((entry) => entry.project.uuid === view.uuid)?.project.name ?? 'Project'
     case 'memory':
-      return view.scope === 'global'
-        ? 'Conversations memory'
-        : (projects.find((entry) => entry.project.uuid === view.projectUuid)?.project.name ??
-          'Project memory')
+      if (view.scope === 'global') return 'Conversations memory'
+      if (view.scope === 'file') return memoryFileName(view.path)
+      return (
+        projects.find((entry) => entry.project.uuid === view.projectUuid)?.project.name ??
+        'Project memory'
+      )
     case 'activity':
       return 'Account and activity'
     case 'search':

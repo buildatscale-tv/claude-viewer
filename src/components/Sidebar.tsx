@@ -23,7 +23,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { formatBytes, formatCount, monthLabel } from '@/lib/format'
 import type { IndexProgress } from '@/lib/exportData'
 import type { Catalog, CodeManifest } from '@/lib/codeTypes'
-import type { ConversationMeta, ExportFileInfo, Manifest, Project } from '@/lib/types'
+import type { ConversationMeta, ExportFileInfo, Manifest, MemoryFile, Project } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import {
   SECTIONS_OF_SOURCE,
@@ -89,6 +89,7 @@ type Props = {
   projects: { file: ExportFileInfo; project: Project }[]
   projectMemories: Record<string, string>
   hasGlobalMemory: boolean
+  memoryFiles: MemoryFile[]
   /** The list under the filter field, built in one place so keys agree. */
   rows: SidebarRow[]
   filter: string
@@ -123,6 +124,7 @@ export function Sidebar({
   projects,
   projectMemories,
   hasGlobalMemory,
+  memoryFiles,
   rows,
   filter,
   onFilter,
@@ -187,7 +189,9 @@ export function Sidebar({
   const counts: Record<Section, string> = {
     conversations: conversationCount.toLocaleString(),
     projects: String(projects.length),
-    memories: String(Object.keys(projectMemories).length + (hasGlobalMemory ? 1 : 0)),
+    memories: String(
+      Object.keys(projectMemories).length + (hasGlobalMemory ? 1 : 0) + memoryFiles.length,
+    ),
     activity: '',
     'code-sessions': sessionCount.toLocaleString(),
     'code-projects': folderCount.toLocaleString(),
