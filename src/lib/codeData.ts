@@ -524,7 +524,11 @@ export class SessionReader {
 
   /** The line index, fetched once per reader. */
   lines(signal?: AbortSignal) {
-    this.indexLoad ??= fetch(this.linesHref, { signal })
+    // The index is shared across opens of this reader. The caller's abort
+    // signal must not be attached to that fetch: React Strict Mode aborts the
+    // first mount, and a cached rejected promise would leave the next open
+    // showing a skeleton forever.
+    this.indexLoad ??= fetch(this.linesHref)
       .then(async (response) => {
         if (!response.ok) throw await readError(response, 'line index')
         return response.json() as Promise<{
@@ -538,7 +542,7 @@ export class SessionReader {
         this.indexLoad = null
         throw error
       })
-    return this.indexLoad
+    return abortable(this.indexLoad, signal)
   }
 
   /** The tail of the session, holding up to `records` conversation records. */
@@ -715,7 +719,7 @@ export class SessionReader {
         ),
       )
     }
-    this.fullBytesLoad ??= fetch(this.bytesHref, { signal })
+    this.fullBytesLoad ??= fetch(this.bytesHref)
       .then(async (response) => {
         if (!response.ok) throw await readError(response, 'session')
         // Bytes, not text. The line index is in byte offsets, and slicing a
@@ -726,8 +730,43 @@ export class SessionReader {
         this.fullBytes = bytes
         return bytes
       })
-    return this.fullBytesLoad
+      .catch((error) => {
+        this.fullBytesLoad = null
+        throw error
+      })
+    return abortable(this.fullBytesLoad, signal)
   }
+}
+
+/**
+ * Rejects when `signal` aborts, without aborting `promise` itself. Used so a
+ * cached fetch can outlive the view that started it.
+ */
+function abortable<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortedError(signal))
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortedError(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => {
+        signal.removeEventListener('abort', onAbort)
+        if (signal.aborted) reject(abortedError(signal))
+        else resolve(value)
+      },
+      (error) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(error)
+      },
+    )
+  })
+}
+
+function abortedError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason
+  const error = new Error('The operation was aborted.')
+  error.name = 'AbortError'
+  return error
 }
 
 /**

@@ -1179,6 +1179,48 @@ describe('SessionReader', () => {
     expect(server.byteRequests()[0].url.startsWith('/api/cc/session/')).toBe(true)
   })
 
+  it('reuses the line index after the first open is aborted', async () => {
+    // React Strict Mode aborts the first mount. The index fetch is shared, so
+    // that abort must not poison the reader the remount reuses.
+    const fixture = fileFixture(conversationFixture())
+    let releaseIndex!: () => void
+    const indexReady = new Promise<void>((resolve) => {
+      releaseIndex = resolve
+    })
+    let indexCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string, init?: RequestInit) => {
+        const url = String(input)
+        if (url.startsWith('/api/cc/lines/')) {
+          indexCalls++
+          await indexReady
+          return new Response(JSON.stringify(fixture.index), { status: 200 })
+        }
+        const range = (init?.headers as Record<string, string> | undefined)?.Range ?? null
+        if (range) {
+          const match = /bytes=(\d+)-(\d+)/.exec(range)
+          if (!match) return new Response('bad range', { status: 416 })
+          const from = Number(match[1])
+          const to = Number(match[2]) + 1
+          return new Response(fixture.bytes.slice(from, to), { status: 206 })
+        }
+        return new Response(fixture.bytes.slice(), { status: 200 })
+      }),
+    )
+
+    const reader = new SessionReader(sessionOf(fixture))
+    const first = new AbortController()
+    const pending = reader.readTail(DEFAULT_WINDOW_RECORDS, first.signal)
+    first.abort()
+    await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+    releaseIndex()
+
+    const tail = await reader.readTail(DEFAULT_WINDOW_RECORDS)
+    expect(tail.lines.at(-1)?.record.uuid).toBe('a3')
+    expect(indexCalls).toBe(1)
+  })
+
   it('surfaces a failed line index and lets the next open retry', async () => {
     const fixture = fileFixture(conversationFixture())
     let attempts = 0
